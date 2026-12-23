@@ -6,6 +6,11 @@
 #include "common-math.cuh"
 #include "fattn-common.cuh"
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ == 610
+#include "fattn-vec-quant.cuh"
+#define FATTN_TILE_DP4A_AVAILABLE
+#endif
+
 // nbatch_fa == number of KQ rows to process per iteration
 // nbatch_K == number of K columns to load in parallel for KQ calculation
 
@@ -444,6 +449,62 @@ static constexpr bool ggml_cuda_flash_attn_ext_tile_may_use_sparse(
 bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_tensor * dst, const int DKQ, const int DV);
 #endif // GGML_USE_HIP
 
+#ifdef FATTN_TILE_DP4A_AVAILABLE
+template <typename T_K, typename T_V, int D, int ncols1, int ncols2>
+static constexpr __device__ bool fattn_tile_use_dp4a() {
+    // A full packed K row increases shared memory for small tiles with D == 512.
+    return std::is_same_v<T_K, block_q8_0> && std::is_same_v<T_V, block_q8_0> &&
+        (D == 128 || D == 256 || D == 512) && ncols2 > 1 && ncols1*ncols2 >= 8;
+}
+
+template <int D>
+struct fattn_tile_q8 {
+    static constexpr int nblocks  = D/QK8_0;
+    static constexpr int nwords   = nblocks*QI8_0;
+    static constexpr int stride_q = nwords + 2*nblocks; // float2 per block, as in the vector kernel
+    static constexpr int stride_k = nwords + nblocks + 1; // odd stride for warp reads across rows
+
+    template <int nwarps, int nbatch_fa, int cpw>
+    static __device__ __forceinline__ void dot(
+            const float * Q, const block_q8_0 * K, float * tile, int stride_K, float * acc) {
+        static_assert(QK8_0 == QK8_1 && nwords % WARP_SIZE == 0, "bad block size");
+        static_assert(nbatch_fa % nwarps == 0 && FATTN_KQ_STRIDE % nbatch_fa == 0, "bad tile");
+#pragma unroll
+        for (int i0 = 0; i0 < nbatch_fa; i0 += nwarps) {
+            const int i = i0 + threadIdx.y;
+#pragma unroll
+            for (int k0 = 0; k0 < nwords; k0 += WARP_SIZE) {
+                const int k = k0 + threadIdx.x;
+                const block_q8_0 & b = K[int64_t(i)*stride_K + k/QI8_0];
+                int v;
+                ggml_cuda_memcpy_1<sizeof(v), 2>(&v, b.qs + 4*(k % QI8_0));
+                ((int *) tile)[i*stride_k + k] = v;
+                if (k % QI8_0 == 0) {
+                    tile[i*stride_k + nwords + k/QI8_0] = __half2float(b.d);
+                }
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int i0 = 0; i0 < nbatch_fa; i0 += WARP_SIZE) {
+            const float * row = tile + (i0 + threadIdx.x)*stride_k;
+#pragma unroll
+            for (int ib = 0; ib < nblocks; ++ib) {
+                const int * v = (const int *) row + ib*QI8_0;
+#pragma unroll
+                for (int jc = 0; jc < cpw; ++jc) {
+                    const float * q = Q + (threadIdx.y*cpw + jc)*stride_q;
+                    const int * u = (const int *) q + ib*QI8_0;
+                    const float d = ((const float2 *) (q + nwords))[ib].x;
+                    acc[(i0/WARP_SIZE)*cpw + jc] += vec_dot_q8_0_q8_1_impl<float, QI8_0>(v, u, row[nwords + ib], d);
+                }
+            }
+        }
+    }
+};
+#endif // FATTN_TILE_DP4A_AVAILABLE
+
 // Function that performs a single iteration in for the KQ matrix multiplication:
 template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int nbatch_fa, int nbatch_K,
     bool use_logit_softcap, bool oob_check, bool bias_indexed, bool use_sparse, typename T_vec_dot, typename T_K>
@@ -581,16 +642,25 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
     float KQ_acc[nbatch_fa/(np*warp_size) * cpw] = {0.0f}; // Accumulators for KQ matrix multiplication.
 
     // KQ = K @ Q matrix multiplication:
-    constexpr int nbatch_K_last = DKQ % nbatch_K;
+#ifdef FATTN_TILE_DP4A_AVAILABLE
+    if constexpr (fattn_tile_use_dp4a<T_K, T_V, DKQ, ncols1, ncols2>()) {
+        static_assert(np == 1 && !oob_check && !use_sparse && !bias_indexed, "expected a full GQA tile");
+        fattn_tile_q8<DKQ>::template dot<nwarps, nbatch_fa, cpw>(
+            Q_tmp, K_h2 + int64_t(k_VKQ_0)*stride_K2, KV_tmp, stride_K2, KQ_acc);
+    } else
+#endif // FATTN_TILE_DP4A_AVAILABLE
+    {
+        constexpr int nbatch_K_last = DKQ % nbatch_K;
 #pragma unroll
-    for (int k_KQ_0 = 0; k_KQ_0 < DKQ - nbatch_K_last; k_KQ_0 += nbatch_K) {
-        flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse>(
-            Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc, rows);
-    }
-    if (nbatch_K_last > 0) {
-        constexpr int k_KQ_0 = DKQ - nbatch_K_last;
-        flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, nbatch_fa, nbatch_K_last, use_logit_softcap, oob_check, bias_indexed, use_sparse>(
-            Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc, rows);
+        for (int k_KQ_0 = 0; k_KQ_0 < DKQ - nbatch_K_last; k_KQ_0 += nbatch_K) {
+            flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse>(
+                Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc, rows);
+        }
+        if (nbatch_K_last > 0) {
+            constexpr int k_KQ_0 = DKQ - nbatch_K_last;
+            flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, nbatch_fa, nbatch_K_last, use_logit_softcap, oob_check, bias_indexed, use_sparse>(
+                Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc, rows);
+        }
     }
 
     // Apply logit softcap + mask, update KQ_max:
@@ -919,8 +989,17 @@ static __global__ void flash_attn_tile(
     __shared__ half  KQ[ncols * nbatch_fa];
     __align__(16) half2 VKQ[cpw * ((DVp/2)/warp_size)] = {{0.0f, 0.0f}};
 #else
+#ifdef FATTN_TILE_DP4A_AVAILABLE
+    using q8 = fattn_tile_q8<DKQ>;
+    constexpr bool use_dp4a = fattn_tile_use_dp4a<T_K, T_V, DKQ, ncols1, ncols2>();
+    constexpr int stride_kv = use_dp4a && q8::stride_k > nbatch_K + cpy_ne ? q8::stride_k : nbatch_K + cpy_ne;
+    __shared__ __align__(16) float Q_tmp[ncols * (use_dp4a ? q8::stride_q : DKQ)];
+    __shared__ __align__(16) float KV_tmp[nbatch_fa * stride_kv + DVp-DV];
+    static_assert(!use_dp4a || sizeof(Q_tmp) + sizeof(KV_tmp) + sizeof(float)*ncols*nbatch_fa <= 48*1024, "tile exceeds Pascal shared memory");
+#else
     __shared__ float Q_tmp[ncols * DKQ];
     __shared__ float KV_tmp[nbatch_fa * (nbatch_K + cpy_ne) + DVp-DV];
+#endif // FATTN_TILE_DP4A_AVAILABLE
     __shared__ float KQ[ncols * nbatch_fa];
     __align__(16) float2 VKQ[cpw * ((DVp/2)/warp_size)] = {{0.0f, 0.0f}};
 #endif // FAST_FP16_AVAILABLE
@@ -934,13 +1013,26 @@ static __global__ void flash_attn_tile(
 
     ggml_cuda_pdl_sync();
 
-    // Load Q data, convert to FP16 if fast:
+    // Load and scale Q once per tile.
 #pragma unroll
     for (int jc0 = 0; jc0 < cpw; ++jc0) {
         const int jc = jc0 + (threadIdx.y / np)*cpw;
 
         const int j = jc / ncols2;
         const int c = jc % ncols2;
+
+#ifdef FATTN_TILE_DP4A_AVAILABLE
+        if constexpr (use_dp4a) {
+            const float * q = (const float *) (Q_f2 + c*s02 + fastmodulo(col_Q_0 + j, ne01)*s01);
+            int    * qs = (int *) (Q_tmp + jc*q8::stride_q);
+            float2 * ds = (float2 *) (qs + q8::nwords);
+#pragma unroll
+            for (int k = 0; k < q8::nwords; k += warp_size) {
+                quantize_q8_1_to_shared<float2, warp_size>(q + 4*k, scale, qs + k, ds + k/QI8_1);
+            }
+            continue;
+        }
+#endif // FATTN_TILE_DP4A_AVAILABLE
 
         constexpr int cpy_ne_D = cpy_ne < DKQp/warp_size ? cpy_ne : DKQp/warp_size;
 
@@ -984,7 +1076,7 @@ static __global__ void flash_attn_tile(
     // Main loop over KV cache:
     const int k_VKQ_max = use_sparse ? KV_max[int64_t(gridDim.x)*ne33*ne11 + list] :
         KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
-    if (ncols2 == 1 || use_sparse) {
+    if constexpr (ncols2 == 1 || use_sparse) {
         // Branch with out-of-bounds checks.
         int k_VKQ_0 = blockIdx.y*nbatch_fa;
         while (k_VKQ_0 <= k_VKQ_max - nbatch_fa) {
